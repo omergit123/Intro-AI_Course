@@ -1,4 +1,3 @@
-import math
 import heapq
 
 import ex1_check
@@ -6,1710 +5,950 @@ import search
 
 id = ["No numbers - I'm special!"]
 
-# I used Claude to help develop and check the admissible action-partitioned heuristic.
+# Use of AI tools:
+# I used Github-copilot for an initial implementation of "__init__", "successor", "h_astar" and "goal_test" methods.
+# I used Gemini for reviewing the code and for suggestions on how to improve.
+# I used Claude (Anthropic) to rewrite the state representation, the successor pruning and the heuristic,
+# and to test the heuristic for admissibility against brute-force optimal costs on small random problems.
+# In addition, I made my own changes to the code.
 
-class _SearchState:
-    __slots__ = ("data", "key", "_hash")
+INF = float("inf")
+CACHE_LIMIT = 1500000       # entries per cache; a full cache is emptied, so memory stays bounded
 
-    def __init__(self, data, key):
-        self.data = data
-        self.key = key
-        self._hash = hash(key)
+
+def _ceil_div(a, b):
+    return -(-a // b)
+
+
+def _all_pairs(node_count, edges):
+    """Dijkstra from every node. edges: directed (source, target, cost) with cost >= 0."""
+    graph = [[] for _ in range(node_count)]
+    for source, target, cost in edges:
+        graph[source].append((target, cost))
+    table = []
+    for start in range(node_count):
+        dist = [INF] * node_count
+        dist[start] = 0
+        pending = [(0, start)]
+        while pending:
+            d, node = heapq.heappop(pending)
+            if d > dist[node]:
+                continue
+            for target, cost in graph[node]:
+                nd = d + cost
+                if nd < dist[target]:
+                    dist[target] = nd
+                    heapq.heappush(pending, (nd, target))
+        table.append(dist)
+    return table
+
+
+class _State:
+    """A search state. `s` is the tuple described in LogisticsProblem. The state is hashed and
+    compared by a key: `s` itself, or, when some trucks / ferries / packages are interchangeable, a
+    canonical key, so states that differ only by swapping such objects are one state (while `s`
+    keeps the real IDs, so the actions generated from it are legal). The key is computed only when
+    the search first hashes the state. `parent` is the tuple of the state it was generated from,
+    not part of the key: the successor function uses it not to generate that state again."""
+    __slots__ = ("s", "parent", "_canon", "_key", "_hash")
+
+    def __init__(self, s, parent, canon):
+        self.s = s
+        self.parent = parent
+        self._canon = canon
+        self._key = None
+
+    def key(self):
+        if self._key is None:
+            self._key = self._canon(self.s) if self._canon else self.s
+            self._hash = hash(self._key)
+        return self._key
 
     def __hash__(self):
+        if self._key is None:
+            self.key()
         return self._hash
 
     def __eq__(self, other):
-        return isinstance(other, _SearchState) and self.key == other.key
+        return self.key() == other.key()
 
+    def __repr__(self):
+        return repr(self.s)
 
-def _sail_count_with_reposition(
-    pairs,
-    package_capacity,
-    weight_capacity,
-    ferry_indices,
-    ferry_capacity,
-    components,
-    ferry_at,
-    truck_locations,
-):
-    trips = []
-    for (source, target), (count, weight) in pairs.items():
-        pair_trips = max(
-            math.ceil(count / package_capacity),
-            math.ceil(weight / weight_capacity),
-        )
-        trips.extend([(source, target)] * pair_trips)
-    if not trips:
-        return 0, 0, 0
-
-    incoming = {}
-    outgoing = {}
-    for source, target in trips:
-        outgoing[source] = outgoing.get(source, 0) + 1
-        incoming[target] = incoming.get(target, 0) + 1
-    zero_cost_links = sum(
-        min(count, incoming.get(component, 0))
-        for component, count in outgoing.items()
-    )
-    empty_sails = max(0, len(trips) - len(ferry_indices) - zero_cost_links)
-    start_counts = {}
-    for ferry_index in ferry_indices:
-        component = components[ferry_at[ferry_index]]
-        start_counts[component] = start_counts.get(component, 0) + 1
-    forced_starts = sum(
-        max(
-            0,
-            count - incoming.get(component, 0) - start_counts.get(component, 0),
-        )
-        for component, count in outgoing.items()
-    )
-    trucks_by_component = {}
-    for location in truck_locations:
-        component = components[location]
-        trucks_by_component[component] = (
-            trucks_by_component.get(component, 0) + 1
-        )
-    carrier_repositions = sum(
-        math.ceil(
-            max(
-                0,
-                max(0, count - incoming.get(component, 0))
-                - trucks_by_component.get(component, 0),
-            )
-            / ferry_capacity
-        )
-        for component, count in outgoing.items()
-    )
-
-    task_neighbors = {}
-    for source, target in trips:
-        task_neighbors.setdefault(source, set()).add(target)
-        task_neighbors.setdefault(target, set()).add(source)
-    task_components = 0
-    unrepresented_components = 0
-    unseen = set(task_neighbors)
-    while unseen:
-        task_components += 1
-        pending = [unseen.pop()]
-        represented = False
-        while pending:
-            component = pending.pop()
-            represented |= start_counts.get(component, 0) > 0
-            for neighbor in task_neighbors[component] & unseen:
-                unseen.remove(neighbor)
-                pending.append(neighbor)
-        if not represented:
-            unrepresented_components += 1
-
-    empty_sails = max(
-        empty_sails,
-        forced_starts,
-        carrier_repositions,
-        unrepresented_components,
-    )
-    return len(trips) + empty_sails, carrier_repositions, sum(
-        max(
-            0,
-            max(0, count - incoming.get(component, 0))
-            - trucks_by_component.get(component, 0),
-        )
-        for component, count in outgoing.items()
-    )
-
-
-# I used Github-copilot for an initial implementation of "__init__", "successor", "h_astar" and "goal_test" methods. 
-# I used Gemini for reviewing the code and for suggestions on how to improve.
-# In addition, I made my own changes to the code.
 
 class LogisticsProblem(search.Problem):
-    """This class implements a logistics problem"""
+    """This class implements a logistics problem.
+
+    A state (wrapped in _State) is a flat tuple of ints:
+      s[i]          truck i:   its location, or n + j while aboard ferry j
+      s[T + j]      ferry j:   the port where it is docked
+      s[T + F + k]  package k: its location, or n + i while inside truck i
+    where n is the number of locations and trucks / ferries / packages are indexed by sorted ID."""
 
     def __init__(self, initial):
-        self.game = initial
-        self.trucks = tuple(sorted(initial["Trucks"]))
-        self.ferries = tuple(sorted(initial["Ferries"]))
-        self.packages = tuple(sorted(initial["Packages"]))
-        self.ferry_types = tuple(
-            (
-                frozenset(initial["Ferries"][ferry][1]),
-                initial["Ferries"][ferry][2],
-            )
-            for ferry in self.ferries
-        )
-        self._ferry_sort_keys = tuple(
-            (tuple(sorted(ports)), capacity)
-            for ports, capacity in self.ferry_types
-        )
-        
-        self.truck_index = {truck: i for i, truck in enumerate(self.trucks)}
-        self.ferry_index = {ferry: i for i, ferry in enumerate(self.ferries)}
-        largest_state_value = max(
-            initial["Locations"], len(self.trucks), len(self.ferries), 1
-        )
-        self._state_bits = largest_state_value.bit_length()
-        self._state_mask = (1 << self._state_bits) - 1
-        self._state_value_count = (
-            2 * len(self.trucks)
-            + len(self.ferries)
-            + 2 * len(self.packages)
-        )
-        # Precompute values as tuples for maximum Python loop performance
-        self.package_weights = tuple(initial["Packages"][p][1] for p in self.packages)
-        self.package_goals = tuple(
-            initial["Packages"][package][2] for package in self.packages
-        )
-        package_groups = {}
-        for package_index, signature in enumerate(
-            zip(self.package_weights, self.package_goals)
-        ):
-            package_groups.setdefault(signature, []).append(package_index)
-        self._identical_package_groups = tuple(
-            tuple(group)
-            for group in package_groups.values()
-            if len(group) > 1
-        )
-        ferry_groups = {}
-        for ferry_index, signature in enumerate(self.ferry_types):
-            ferry_groups.setdefault(signature, []).append(ferry_index)
-        self._identical_ferry_groups = tuple(
-            tuple(group)
-            for group in ferry_groups.values()
-            if len(group) > 1
-        )
-        self.truck_capacities = tuple(initial["Trucks"][t][1] for t in self.trucks)
-        truck_groups = {}
-        for truck_index, capacity in enumerate(self.truck_capacities):
-            truck_groups.setdefault(capacity, []).append(truck_index)
-        self._identical_truck_groups = tuple(
-            tuple(group)
-            for group in truck_groups.values()
-            if len(group) > 1
-        )
-        self.num_trucks = max(1, len(self.trucks))
-        self.ferry_served_ports = tuple(initial["Ferries"][f][1] for f in self.ferries)
-        package_counts_per_truck = []
-        for capacity in self.truck_capacities:
-            load = count = 0
-            for weight in sorted(self.package_weights):
-                if load + weight > capacity:
+        n = initial["Locations"]
+        self.n = n
+        trucks = sorted(initial["Trucks"])
+        ferries = sorted(initial["Ferries"])
+        packages = sorted(initial["Packages"])
+        self.truck_ids, self.ferry_ids, self.package_ids = trucks, ferries, packages
+        T, F, P = len(trucks), len(ferries), len(packages)
+        self.T, self.F, self.P, self.TF = T, F, P, T + F
+
+        self.cap = tuple(initial["Trucks"][t][1] for t in trucks)
+        self.ferry_cap = tuple(initial["Ferries"][f][2] for f in ferries)
+        self.weight = tuple(initial["Packages"][p][1] for p in packages)
+        self.dest = tuple(initial["Packages"][p][2] for p in packages)
+        served = [set(initial["Ferries"][f][1]) for f in ferries]
+        ferry_start = [initial["Ferries"][f][0] for f in ferries]
+
+        # A truck lighter than every package can never load anything, so it never needs to act.
+        lightest = min(self.weight, default=0)
+        self.active_trucks = tuple(i for i in range(T) if self.cap[i] >= lightest)
+        self.max_cap = max((self.cap[i] for i in self.active_trucks), default=1)
+        # the trucks that can carry package k at all
+        self.carriers = tuple(
+            tuple(i for i in self.active_trucks if self.cap[i] >= self.weight[k]) for k in range(P))
+        self.max_count = 1                      # the most packages one truck can hold at once
+        for i in self.active_trucks:
+            room, count = self.cap[i], 0
+            for w in sorted(self.weight):
+                if w > room:
                     break
-                load += weight
+                room -= w
                 count += 1
-            package_counts_per_truck.append(count)
-        max_packages_per_truck = max([1] + package_counts_per_truck)
-        self.max_packages_per_truck = max_packages_per_truck
-        total_package_weight = sum(self.package_weights)
-        truck_weight_capacities = tuple(
-            min(capacity, total_package_weight)
-            for capacity in self.truck_capacities
-        )
-        max_weight_per_truck = max(
-            [1] + list(truck_weight_capacities)
-        )
-        self.max_weight_per_truck = max_weight_per_truck
-        self.ferry_packages_per_move = tuple(
-            sum(
-                sorted(package_counts_per_truck, reverse=True)[
-                    :initial["Ferries"][ferry][2]
-                ]
-            )
-            for ferry in self.ferries
-        )
-        ferry_weight_capacities = tuple(
-            sum(
-                sorted(truck_weight_capacities, reverse=True)[
-                    :initial["Ferries"][ferry][2]
-                ]
-            )
-            for ferry in self.ferries
-        )
-        self.ferry_weights_per_move = ferry_weight_capacities
-        self.max_packages_per_sail = max(
-            self.ferry_packages_per_move, default=0
-        )
-        self.max_weight_per_sail = max(ferry_weight_capacities, default=0)
-        self.max_packages_per_move = max(
-            [max_packages_per_truck]
-            + list(self.ferry_packages_per_move)
-        )
-        self.max_weight_per_move = max(
-            [max_weight_per_truck] + list(ferry_weight_capacities)
-        )
+            self.max_count = max(self.max_count, count)
 
-        # Collect all valid ports for UNLOAD pruning
-        self.all_ports = set(initial.get("Ports", []))
-        for ports in self.ferry_served_ports:
-            self.all_ports.update(ports)
+        neighbors = [set() for _ in range(n)]
+        for a, b in initial["Roads"]:
+            if a != b:
+                neighbors[a].add(b)
+                neighbors[b].add(a)
+        # for the graphs only: a ferry can also be at its starting port (adding it only lowers bounds)
+        ports = [served[j] | {ferry_start[j]} for j in range(F)]
 
-        roads_dict = {location: [] for location in range(initial["Locations"])}
-        for source, target in initial["Roads"]:
-            roads_dict[source].append(target)
-            roads_dict[target].append(source)
-        self.roads = {loc: tuple(sorted(neighbors)) for loc, neighbors in roads_dict.items()}
-
-        location_count = initial["Locations"]
-        onboard_nodes = {}
-        next_node = location_count
-        for ferry_index, ports in enumerate(self.ferry_served_ports):
-            for port in sorted(set(ports)):
-                onboard_nodes[ferry_index, port] = next_node
-                next_node += 1
-
-        transport_graph = [[] for _ in range(next_node)]
-        for location, neighbors in self.roads.items():
-            for neighbor in neighbors:
-                transport_graph[location].append((neighbor, 1))
-        for ferry_index, ports in enumerate(self.ferry_served_ports):
-            ports = sorted(set(ports))
-            for port in ports:
-                onboard = onboard_nodes[ferry_index, port]
-                transport_graph[port].append((onboard, 1))
-                transport_graph[onboard].append((port, 1))
-                for destination in ports:
-                    if destination != port:
-                        transport_graph[onboard].append(
-                            (onboard_nodes[ferry_index, destination], 3)
-                        )
-
-        self._onboard_nodes = onboard_nodes
-        self._transport_distances = []
-        for source in range(next_node):
-            distances = [float("inf")] * next_node
-            distances[source] = 0
-            pending = [(0, source)]
-            while pending:
-                distance, current = heapq.heappop(pending)
-                if distance != distances[current]:
+        # ---- Dead locations: repeatedly remove a location that holds nothing (no truck / package
+        # start, no goal) and has at most one way in or out. A visit to it is a detour that can be cut
+        # from any plan (do its loads / unloads at the neighbor instead), so no optimal plan needs it.
+        interesting = {initial["Trucks"][t][0] for t in trucks}
+        interesting.update(initial["Packages"][p][0] for p in packages)
+        interesting.update(self.dest)
+        live = [True] * n
+        changed = True
+        while changed:
+            changed = False
+            for x in range(n):
+                if not live[x] or x in interesting:
                     continue
-                for neighbor, cost in transport_graph[current]:
-                    candidate = distance + cost
-                    if candidate < distances[neighbor]:
-                        distances[neighbor] = candidate
-                        heapq.heappush(pending, (candidate, neighbor))
-            self._transport_distances.append(distances)
+                degree = sum(1 for y in neighbors[x] if live[y])
+                degree += sum(1 for j in range(F)
+                              if x in ports[j] and any(live[q] for q in ports[j] if q != x))
+                if degree <= 1:
+                    live[x] = False
+                    changed = True
+        self.adj = tuple(tuple(sorted(y for y in neighbors[x] if live[y])) if live[x] else ()
+                         for x in range(n))
+        live_ports = [sorted(p for p in ports[j] if live[p]) for j in range(F)]
+        self.useful_ferries = tuple(j for j in range(F) if len(live_ports[j]) >= 2)
+        self.sail_targets = tuple(
+            tuple(sorted(p for p in served[j] if live[p])) if j in self.useful_ferries else ()
+            for j in range(F))
+        self.boardable = tuple(tuple(j for j in self.useful_ferries if x in ports[j]) for x in range(n))
 
-        start = self._encode_state(
-            (
-                tuple(initial["Trucks"][truck][0] for truck in self.trucks),
-                (None,) * len(self.trucks),
-                tuple(initial["Ferries"][ferry][0] for ferry in self.ferries),
-                tuple(initial["Packages"][package][0] for package in self.packages),
-                (None,) * len(self.packages),
-            )
-        )
-        self._heuristic_cache = {}
+        # ---- Key locations: road junctions and dead ends, ports, and the places where a truck or a
+        # package starts or a package must go. The other locations form chains between key ones.
+        # (a) Some optimal plan loads and unloads only at key locations: shift all the loads / unloads
+        #     inside one chain together along it; each truck's driving is then a sum of concave
+        #     functions of the shift, so an end of the range is no worse, and there one more of them
+        #     sits on a key location. Repeat.
+        # (b) In such a plan a truck inside a chain only passes through it, and its drives commute
+        #     with every other agent's actions, so they can be made consecutive.
+        # So: UNLOAD only at key locations, and while a truck is inside a chain, only it drives.
+        self.key = tuple(live[x] and (len(self.adj[x]) != 2 or x in interesting
+                                      or any(x in live_ports[j] for j in self.useful_ferries))
+                         for x in range(n))
 
-        # ---------------- Exact Truck Distances Matrix (Floyd-Warshall) ----------------
-        locations = range(initial["Locations"])
-        truck_distances = [[float("inf")] * len(locations) for _ in locations]
-        
-        for i in locations:
-            truck_distances[i][i] = 0
-            
-        for source, target in initial["Roads"]:
-            truck_distances[source][target] = truck_distances[target][source] = 1
-            
-        for ports in self.ferry_served_ports:
-            for source in ports:
-                for target in ports:
-                    if source != target:
-                        # Cost for truck crossing: BOARD(1) + SAIL(3) + DISEMBARK(1) = 5
-                        truck_distances[source][target] = min(truck_distances[source][target], 5)
-                        
-        for k in locations:
-            for i in locations:
-                for j in locations:
-                    if truck_distances[i][k] + truck_distances[k][j] < truck_distances[i][j]:
-                        truck_distances[i][j] = truck_distances[i][k] + truck_distances[k][j]
-                        
-        self.truck_distances = truck_distances
-        movement_distances = [[float("inf")] * len(locations) for _ in locations]
-        for i in locations:
-            movement_distances[i][i] = 0
-        for source, target in initial["Roads"]:
-            movement_distances[source][target] = movement_distances[target][source] = 1
-        for ports in self.ferry_served_ports:
-            for source in ports:
-                for target in ports:
-                    if source != target:
-                        movement_distances[source][target] = min(
-                            movement_distances[source][target], 3
-                        )
-        for k in locations:
-            for i in locations:
-                for j in locations:
-                    if (
-                        movement_distances[i][k] + movement_distances[k][j]
-                        < movement_distances[i][j]
-                    ):
-                        movement_distances[i][j] = (
-                            movement_distances[i][k] + movement_distances[k][j]
-                        )
-        self.movement_distances = movement_distances
-        road_move_distances = [[float("inf")] * len(locations) for _ in locations]
-        sail_move_distances = [[float("inf")] * len(locations) for _ in locations]
-        for location in locations:
-            road_move_distances[location][location] = 0
-            sail_move_distances[location][location] = 0
-        for source, target in initial["Roads"]:
-            road_move_distances[source][target] = 1
-            road_move_distances[target][source] = 1
-            sail_move_distances[source][target] = 0
-            sail_move_distances[target][source] = 0
-        for ports in self.ferry_served_ports:
-            for source in ports:
-                for target in ports:
-                    if source != target:
-                        road_move_distances[source][target] = min(
-                            road_move_distances[source][target], 0
-                        )
-                        sail_move_distances[source][target] = min(
-                            sail_move_distances[source][target], 1
-                        )
-        def components_without_ferries(excluded_mask):
-            graph = [[] for _ in locations]
-            for source, target in initial["Roads"]:
-                graph[source].append(target)
-                graph[target].append(source)
-            for ferry_index, ports in enumerate(self.ferry_served_ports):
-                if excluded_mask & (1 << ferry_index):
-                    continue
-                for source in ports:
-                    for target in ports:
-                        if source != target:
-                            graph[source].append(target)
-            component = [-1] * len(locations)
-            component_id = 0
-            for location in locations:
-                if component[location] != -1:
-                    continue
-                component[location] = component_id
-                pending = [location]
-                while pending:
-                    current = pending.pop()
-                    for neighbor in graph[current]:
-                        if component[neighbor] == -1:
-                            component[neighbor] = component_id
-                            pending.append(neighbor)
-                component_id += 1
-            return tuple(component)
+        # ---- Parts of the map with no road or ferry between them never interact, so some optimal
+        # plan finishes one part before it acts in the next: only the first unfinished part acts.
+        part = list(range(n))
 
-        self._locations_without_ferry = [
-            components_without_ferries(1 << ferry_index)
-            for ferry_index in range(len(self.ferries))
-        ]
-        identical_ferries = {}
-        for ferry_index, ports in enumerate(self.ferry_served_ports):
-            key = frozenset(ports)
-            identical_ferries[key] = (
-                identical_ferries.get(key, 0) | (1 << ferry_index)
-            )
-        ferry_group_masks = {
-            mask
-            for mask in identical_ferries.values()
-            if mask.bit_count() > 1
-        }
-        if len(self.ferries) <= 3:
-            ferry_group_masks.update(
-                mask
-                for mask in range(1, 1 << len(self.ferries))
-                if mask.bit_count() > 1
-            )
-        self._locations_without_ferry_groups = tuple(
-            (
-                mask,
-                components_without_ferries(mask),
-                tuple(
-                    ferry_index
-                    for ferry_index in range(len(self.ferries))
-                    if mask & (1 << ferry_index)
-                ),
-            )
-            for mask in ferry_group_masks
-        )
-        for distances in (road_move_distances, sail_move_distances):
-            for k in locations:
-                for i in locations:
-                    for j in locations:
-                        distances[i][j] = min(
-                            distances[i][j],
-                            distances[i][k] + distances[k][j],
-                        )
-        self.package_road_distances = road_move_distances
-        self.package_sail_distances = sail_move_distances
+        def root(x):
+            while part[x] != x:
+                part[x] = part[part[x]]
+                x = part[x]
+            return x
 
-        location_count = initial["Locations"]
-        self._ferry_state_nodes = {}
-        next_node = location_count
-        for ferry_index, ports in enumerate(self.ferry_served_ports):
-            for port in sorted(set(ports)):
-                self._ferry_state_nodes[ferry_index, port] = next_node
-                next_node += 1
+        for a in range(n):
+            for b in self.adj[a]:
+                part[root(a)] = root(b)
+        for j in self.useful_ferries:
+            for p in live_ports[j][1:]:
+                part[root(p)] = root(live_ports[j][0])
+        self.part = tuple(root(x) for x in range(n))
+        self.ferry_part = tuple(self.part[live_ports[j][0]] if live_ports[j] else -1 for j in range(F))
 
-        transport_graph = [[] for _ in range(next_node)]
-        transport_edges = []
+        # ---- Ferry trips. Some optimal plan boards trucks onto a ferry right before it sails (a BOARD
+        # commutes with every action not on that ferry, and with a DISEMBARK from it, which only frees
+        # room) and lets them off right after it arrives (the same way). On a ferry that holds one
+        # truck, or that has only two ports, a truck rides exactly one SAIL (riding P->Q->R can be
+        # P->R, and riding on a two-port ferry only brings the truck back). So on such a ferry, while
+        # any truck is aboard, only that ferry's BOARD / SAIL / DISEMBARK come next.
+        self.one_trip = tuple(j in self.useful_ferries and (self.ferry_cap[j] == 1 or len(live_ports[j]) == 2)
+                              for j in range(F))
+        self.split = len({self.part[initial["Packages"][p][0]] for p in packages}) > 1
 
-        def add_transport_edge(
-            first, second, cost, package_capacity, weight_capacity, is_road=False
-        ):
-            edge_index = len(transport_edges)
-            transport_edges.append(
-                (cost, max(1, package_capacity), max(1, weight_capacity), is_road)
-            )
-            transport_graph[first].append((second, edge_index))
-            transport_graph[second].append((first, edge_index))
+        # The heuristic must be admissible in every state, also in states this successor function
+        # never creates (e.g. a truck on a dead location), so its graphs use every road and ferry.
+        roads = [(a, b) for a in range(n) for b in neighbors[a] if b > a]
+        ferry_ports = [sorted(ports[j]) for j in range(F)]
+        sailing = tuple(j for j in range(F) if len(ferry_ports[j]) >= 2)
+        self.max_ferry_cap = max((self.ferry_cap[j] for j in sailing), default=1)
 
-        movement_components = components_without_ferries(0)
-        self._movement_components = movement_components
-        package_components = {
-            movement_components[initial["Packages"][package][0]]
-            for package in self.packages
-        }
-        self._separate_package_components = len(package_components) > 1
-        component_capacities = {}
-        for truck_index, truck in enumerate(self.trucks):
-            component = movement_components[initial["Trucks"][truck][0]]
-            packages, weight = component_capacities.get(component, (0, 0))
-            component_capacities[component] = (
-                max(packages, package_counts_per_truck[truck_index]),
-                max(weight, truck_weight_capacities[truck_index]),
-            )
+        # ---- Symmetry: trucks of the same capacity, ferries with the same ports and capacity, and
+        # packages with the same weight and goal are interchangeable.
+        def type_ids(signatures):
+            ids = {}
+            return tuple(ids.setdefault(sig, len(ids)) for sig in signatures)
 
-        for source, target in initial["Roads"]:
-            package_capacity, weight_capacity = component_capacities.get(
-                movement_components[source],
-                (self.max_packages_per_truck, max_weight_per_truck),
-            )
-            add_transport_edge(
-                source,
-                target,
-                1,
-                package_capacity,
-                weight_capacity,
-                True,
-            )
-        for ferry_index, ports in enumerate(self.ferry_served_ports):
-            ferry_nodes = [
-                (port, self._ferry_state_nodes[ferry_index, port])
-                for port in sorted(set(ports))
-            ]
-            for port, ferry_node in ferry_nodes:
-                add_transport_edge(
-                    port,
-                    ferry_node,
-                    1,
-                    self.max_packages_per_truck,
-                    max_weight_per_truck,
-                )
-            for i, (source, source_node) in enumerate(ferry_nodes):
-                for target, target_node in ferry_nodes[i + 1:]:
-                    add_transport_edge(
-                        source_node,
-                        target_node,
-                        3,
-                        self.ferry_packages_per_move[ferry_index],
-                        self.ferry_weights_per_move[ferry_index],
-                    )
+        self.ttype = type_ids(self.cap)
+        self.ftype = type_ids((tuple(sorted(served[j])), self.ferry_cap[j]) for j in range(F))
+        self.ptype = type_ids(zip(self.weight, self.dest))
+        self.truck_symmetry = len(set(self.ttype)) < T
+        self.ferry_symmetry = len(set(self.ftype)) < F
+        package_symmetry = len(set(self.ptype)) < P
+        if self.truck_symmetry or self.ferry_symmetry:
+            canon = self._canon_general
+        elif package_symmetry:
+            groups = {}
+            for k in range(P):
+                groups.setdefault(self.ptype[k], []).append(self.TF + k)
+            self._package_groups = tuple(tuple(g) for g in groups.values() if len(g) > 1)
+            canon = self._canon_packages
+        else:
+            canon = None
+        if canon:
+            keys = {}
 
-        discovery = [-1] * next_node
-        low = [0] * next_node
-        bridge_sides = []
+            def cached_canon(s):
+                key = keys.get(s)
+                if key is None:
+                    if len(keys) >= CACHE_LIMIT:
+                        keys.clear()
+                    key = keys[s] = canon(s)
+                return key
+
+            self._canon = cached_canon
+        else:
+            self._canon = None
+
+        # ---- Road bridges: road edges whose removal (keeping the ferries) disconnects the map.
+        # Every truck crossing of a bridge is a DRIVE on that very road.
+        graph = [[] for _ in range(n + F)]     # node n + j stands for ferry j
+        edge_list = []
+        for a, b in roads:
+            graph[a].append((b, len(edge_list)))
+            graph[b].append((a, len(edge_list)))
+            edge_list.append((a, b))
+        for j in sailing:
+            for p in ferry_ports[j]:
+                graph[p].append((n + j, len(edge_list)))
+                graph[n + j].append((p, len(edge_list)))
+                edge_list.append(None)
+        tin = [-1] * (n + F)
+        tout = [0] * (n + F)
+        low = [0] * (n + F)
+        bridge_children = {}                   # road index -> the DFS child below the bridge
         clock = 0
-
-        def find_bridges(node, parent_edge):
-            nonlocal clock
-            discovery[node] = low[node] = clock
+        for root in range(n + F):
+            if tin[root] != -1 or not graph[root]:
+                continue
+            tin[root] = low[root] = clock
             clock += 1
-            subtree = {node}
-            for neighbor, edge_index in transport_graph[node]:
-                if edge_index == parent_edge:
-                    continue
-                if discovery[neighbor] == -1:
-                    child_subtree = find_bridges(neighbor, edge_index)
-                    if low[neighbor] > discovery[node]:
-                        bridge_sides.append(
-                            (*transport_edges[edge_index], frozenset(child_subtree))
-                        )
-                    subtree.update(child_subtree)
-                    low[node] = min(low[node], low[neighbor])
+            stack = [(root, -1, iter(graph[root]))]
+            while stack:
+                node, parent_edge, it = stack[-1]
+                for nxt, edge in it:
+                    if edge == parent_edge:
+                        continue
+                    if tin[nxt] == -1:
+                        tin[nxt] = low[nxt] = clock
+                        clock += 1
+                        stack.append((nxt, edge, iter(graph[nxt])))
+                        break
+                    low[node] = min(low[node], tin[nxt])
                 else:
-                    low[node] = min(low[node], discovery[neighbor])
-            return subtree
+                    stack.pop()
+                    tout[node] = clock
+                    if stack:
+                        parent = stack[-1][0]
+                        low[parent] = min(low[parent], low[node])
+                        if low[node] > tin[parent] and edge_list[parent_edge] is not None:
+                            bridge_children[parent_edge] = node
+        bridge_road = set()
+        far_side = [[] for _ in range(n)]      # bridges that have this location on their far side
+        for b, (edge, child) in enumerate(sorted(bridge_children.items())):
+            bridge_road.add(frozenset(edge_list[edge]))
+            for x in range(n):
+                if tin[child] <= tin[x] < tout[child]:
+                    far_side[x].append(b)
+        self.n_bridges = len(bridge_children)
+        self.far_side = tuple(tuple(f) for f in far_side)
+        self.far_mask = tuple(sum(1 << b for b in f) for f in far_side)
+        self._bridge_paths = {}
 
-        for node in range(next_node):
-            if discovery[node] == -1:
-                find_bridges(node, -1)
-        self._transport_bridges = tuple(
-            (
-                cost,
-                capacity,
-                weight_capacity,
-                is_road,
-                sum(1 << node for node in side),
-            )
-            for cost, capacity, weight_capacity, is_road, side in bridge_sides
-        )
-        bridge_membership = [0] * next_node
-        for bridge_index, (_, _, _, _, side_mask) in enumerate(
-            self._transport_bridges
-        ):
-            bridge_bit = 1 << bridge_index
-            while side_mask:
-                node_bit = side_mask & -side_mask
-                bridge_membership[node_bit.bit_length() - 1] |= bridge_bit
-                side_mask ^= node_bit
-        self._bridge_crossings = tuple(
-            tuple(
-                (
-                    bridge_membership[source]
-                    & ~bridge_membership[target],
-                    bridge_membership[target]
-                    & ~bridge_membership[source],
-                )
-                for target in range(location_count)
-            )
-            for source in range(next_node)
-        )
-        super().__init__(start)
+        # ---- Distance tables on a graph of locations plus "aboard ferry j at port p" nodes.
+        aboard = [[-1] * n for _ in range(F)]
+        nodes = n
+        for j in sailing:
+            for p in ferry_ports[j]:
+                aboard[j][p] = nodes
+                nodes += 1
+        self.aboard_node = aboard
 
-    def _pack_state_int(self, state):
-        truck_at, truck_on, ferry_at, package_at, package_in = state
-        values = [
-            0 if location is None else location + 1
-            for location in truck_at
-        ]
-        values.extend(
-            0 if ferry is None else self.ferry_index[ferry] + 1
-            for ferry in truck_on
-        )
-        values.extend(location + 1 for location in ferry_at)
-        values.extend(
-            0 if location is None else location + 1
-            for location in package_at
-        )
-        values.extend(
-            0 if truck is None else self.truck_index[truck] + 1
-            for truck in package_in
-        )
-        packed = 0
-        for index, value in enumerate(values):
-            packed |= value << (index * self._state_bits)
-        return packed
+        def tables(road_cost, board, sail, disembark):
+            edges = []
+            for a, b in roads:
+                c = road_cost(a, b)
+                edges += [(a, b, c), (b, a, c)]
+            for j in sailing:
+                for p in ferry_ports[j]:
+                    edges += [(p, aboard[j][p], board), (aboard[j][p], p, disembark)]
+                    edges += [(aboard[j][p], aboard[j][q], sail) for q in ferry_ports[j] if q != p]
+            return _all_pairs(nodes, edges)
 
-    def _pack_state(self, state):
-        return self._pack_state_int(state)
+        def off_bridge(a, b):
+            return 0 if frozenset((a, b)) in bridge_road else 1
 
-    def _encode_state(self, state):
-        if (
-            not self._identical_package_groups
-            and not self._identical_ferry_groups
-            and not self._identical_truck_groups
-        ):
-            return self._pack_state(state)
+        self.dist_move = tables(lambda a, b: 1, 1, 3, 1)       # all movement actions
+        self.dist_off_bridge = tables(off_bridge, 1, 3, 1)     # all movement except bridge drives
+        self.dist_drive = tables(off_bridge, 0, 0, 0)          # non-bridge drives only
+        self.dist_ferry = tables(lambda a, b: 0, 1, 3, 1)      # boards, sails, disembarks only
 
-        truck_at, truck_on, ferry_at, package_at, package_in = state
-        canonical_truck_at = list(truck_at)
-        canonical_truck_on = list(truck_on)
-        truck_remapping = {
-            truck_index: truck_index for truck_index in range(len(self.trucks))
-        }
-        cargo_by_truck = [[] for _ in self.trucks]
-        for package_index, carrier in enumerate(package_in):
-            if carrier is not None:
-                cargo_by_truck[self.truck_index[carrier]].append(
-                    (
-                        self.package_weights[package_index],
-                        self.package_goals[package_index],
-                    )
-                )
-        cargo_by_truck = tuple(
-            tuple(sorted(cargo)) for cargo in cargo_by_truck
-        )
+        # ---- Islands (road components) and how many ferry hops separate them. One ferry links all
+        # the islands of its ports, so any single SAIL, and any single trip aboard one ferry (BOARD
+        # ... DISEMBARK), brings a package at most one hop closer to its goal.
+        def components(removed):
+            parent = list(range(n))
 
-        def truck_signature(truck_index):
-            if truck_at[truck_index] is not None:
-                travel_state = (0, truck_at[truck_index])
+            def find(x):
+                while parent[x] != x:
+                    parent[x] = parent[parent[x]]
+                    x = parent[x]
+                return x
+
+            for a, b in roads:
+                parent[find(a)] = find(b)
+            for j in sailing:
+                if j not in removed:
+                    for p in ferry_ports[j][1:]:
+                        parent[find(p)] = find(ferry_ports[j][0])
+            names = {}
+            return tuple(names.setdefault(find(x), len(names)) for x in range(n))
+
+        island = components(set(sailing))
+        self.island = island
+        island_count = max(island, default=-1) + 1
+        island_links = [set() for _ in range(island_count)]
+        for j in sailing:
+            linked = {island[p] for p in ferry_ports[j]}
+            for i1 in linked:
+                island_links[i1] |= linked - {i1}
+        hops = []
+        for start in range(island_count):
+            dist = [INF] * island_count
+            dist[start] = 0
+            frontier = [start]
+            while frontier:
+                nxt = []
+                for a in frontier:
+                    for b in island_links[a]:
+                        if dist[b] == INF:
+                            dist[b] = dist[a] + 1
+                            nxt.append(b)
+                frontier = nxt
+            hops.append(dist)
+        self.hops = tuple(tuple(hops[island[x]][island[y]] for y in range(n)) for x in range(n))
+
+        # ---- Ferry cuts. For a set G of ferries, the map without G falls into components; any
+        # package that must change component crosses on a ferry of G. We use three ways of splitting
+        # the ferries into disjoint sets (each ferry alone, ferries with identical ports together, all
+        # ferries together); the actions of disjoint sets are different, so their bounds add up.
+        by_ports = {}
+        for j in sailing:
+            by_ports.setdefault(tuple(ferry_ports[j]), []).append(j)
+        partitions = {tuple((j,) for j in sailing), tuple(tuple(g) for g in by_ports.values())}
+        if sailing:
+            partitions.add((sailing,))
+        self.ferry_partitions = []
+        for partition in sorted(partitions):
+            groups = []
+            for group in partition:
+                comp = components(set(group))
+                if all(len({comp[p] for p in ferry_ports[j]}) == 1 for j in group):
+                    continue                    # these ferries never cross between components
+                groups.append((frozenset(group), group, comp, max(self.ferry_cap[j] for j in group),
+                               max(comp) + 1))
+            if groups:
+                self.ferry_partitions.append(tuple(groups))
+
+        self._h_cache = {}
+        self._bridge_cache = {}     # bridge bound by (truck locations, package positions)
+        self._cut_cache = {}        # ferry-cut bound by islands of trucks / ferries / packages
+        start = [initial["Trucks"][t][0] for t in trucks]
+        start += ferry_start
+        start += [initial["Packages"][p][0] for p in packages]
+        search.Problem.__init__(self, _State(tuple(start), None, self._canon))
+
+    # ------------------------------------------------------------------ states
+
+    def _canon_packages(self, s):
+        """Only packages are interchangeable: sort the positions inside each group of them."""
+        key = list(s)
+        for group in self._package_groups:
+            for index, value in zip(group, sorted(s[i] for i in group)):
+                key[index] = value
+        return tuple(key)
+
+    def _canon_general(self, s):
+        """A key that is the same exactly for states equal up to swapping interchangeable objects:
+        each standing truck by (type, location, types of its cargo), each ferry by (type, port, the
+        trucks aboard), each lying package by (type, location)."""
+        n, T, TF = self.n, self.T, self.TF
+        ptype = self.ptype
+        cargo = [[] for _ in range(T)]
+        lying = []
+        for k in range(self.P):
+            v = s[TF + k]
+            if v < n:
+                lying.append((ptype[k], v))
             else:
-                ferry_index = self.ferry_index[truck_on[truck_index]]
-                travel_state = (
-                    1,
-                    self._ferry_sort_keys[ferry_index],
-                    ferry_at[ferry_index],
-                )
-            return travel_state, cargo_by_truck[truck_index]
-
-        for group in self._identical_truck_groups:
-            ordered_trucks = sorted(group, key=truck_signature)
-            for canonical_index, original_index in zip(group, ordered_trucks):
-                truck_remapping[original_index] = canonical_index
-                canonical_truck_at[canonical_index] = truck_at[original_index]
-                canonical_truck_on[canonical_index] = truck_on[original_index]
-        canonical_package_in = [
-            None
-            if carrier is None
-            else self.trucks[truck_remapping[self.truck_index[carrier]]]
-            for carrier in package_in
-        ]
-
-        ferry_remapping = {}
-        canonical_ferry_at = list(ferry_at)
-
-        for group in self._identical_ferry_groups:
-            ordered_ferries = sorted(
-                (
-                    ferry_at[ferry_index],
-                    tuple(
-                        truck_index
-                        for truck_index, aboard in enumerate(canonical_truck_on)
-                        if aboard == self.ferries[ferry_index]
-                    ),
-                    ferry_index,
-                )
-                for ferry_index in group
-            )
-            for canonical_index, (_, _, original_index) in zip(
-                group, ordered_ferries
-            ):
-                canonical_ferry_at[canonical_index] = ferry_at[original_index]
-                original_ferry = self.ferries[original_index]
-                canonical_ferry = self.ferries[canonical_index]
-                ferry_remapping[original_ferry] = canonical_ferry
-        canonical_truck_on = tuple(
-            ferry_remapping.get(aboard, aboard)
-            for aboard in canonical_truck_on
-        )
-
-        canonical_package_at = list(package_at)
-        for group in self._identical_package_groups:
-            package_positions = sorted(
-                (
-                    0 if package_at[index] is None else package_at[index] + 1,
-                    0
-                    if canonical_package_in[index] is None
-                    else self.truck_index[canonical_package_in[index]] + 1,
-                )
-                for index in group
-            )
-            for package_index, (location, truck) in zip(
-                group, package_positions
-            ):
-                canonical_package_at[package_index] = (
-                    None if location == 0 else location - 1
-                )
-                canonical_package_in[package_index] = (
-                    None if truck == 0 else self.trucks[truck - 1]
-                )
-
-        canonical_state = (
-            tuple(canonical_truck_at),
-            canonical_truck_on,
-            tuple(canonical_ferry_at),
-            tuple(canonical_package_at),
-            tuple(canonical_package_in),
-        )
-        return _SearchState(
-            state, self._pack_state_int(canonical_state)
-        )
-
-    def _decode_state(self, state):
-        if isinstance(state, _SearchState):
-            return state.data
-        packed = state
-        values = (
-            (packed >> (index * self._state_bits)) & self._state_mask
-            for index in range(self._state_value_count)
-        )
-        values = iter(values)
-
-        def decode_locations(count, nullable):
-            result = []
-            for _ in range(count):
-                value = next(values)
-                result.append(None if nullable and value == 0 else value - 1)
-            return tuple(result)
-
-        truck_at = decode_locations(len(self.trucks), True)
-        truck_on = tuple(
-            None if value == 0 else self.ferries[value - 1]
-            for value in (next(values) for _ in self.trucks)
-        )
-        ferry_at = decode_locations(len(self.ferries), False)
-        package_at = decode_locations(len(self.packages), True)
-        package_in = tuple(
-            None if value == 0 else self.trucks[value - 1]
-            for value in (next(values) for _ in self.packages)
-        )
-        return truck_at, truck_on, ferry_at, package_at, package_in
+                cargo[v - n].append(ptype[k])
+        standing = []
+        aboard = [[] for _ in range(self.F)]
+        for i in range(T):
+            c = tuple(sorted(cargo[i]))
+            if s[i] < n:
+                standing.append((self.ttype[i], s[i], c))
+            else:
+                aboard[s[i] - n].append((self.ttype[i], c))
+        ferries = sorted((self.ftype[j], s[T + j], tuple(sorted(aboard[j]))) for j in range(self.F))
+        lying.sort()
+        standing.sort()
+        return tuple(standing), tuple(ferries), tuple(lying)
 
     def path_cost(self, c, state1, action, state2):
         """ Do not change this. Returns the cost of reaching state2 from state1 via action,
         given cost c to reach state1: SAIL costs 3, every other action costs 1"""
         return c + (3 if action.startswith("SAIL") else 1)
 
+    # ------------------------------------------------------------------ successor
+
     def successor(self, state):
-        truck_at, truck_on, ferry_at, package_at, package_in = self._decode_state(state)
+        """ Generates the successor states returns [(action, achieved_states, ...)]
 
-        active_component = None
-        if self._separate_package_components:
-            for package_index, goal in enumerate(self.package_goals):
-                if package_in[package_index] is not None or package_at[package_index] != goal:
-                    if package_in[package_index] is None:
-                        location = package_at[package_index]
-                    else:
-                        truck_index = self.truck_index[package_in[package_index]]
-                        location = truck_at[truck_index]
-                        if location is None:
-                            ferry_index = self.ferry_index[truck_on[truck_index]]
-                            location = ferry_at[ferry_index]
-                    active_component = self._movement_components[location]
-                    break
+        Pruning (none of it removes every optimal plan):
+          * a truck standing at the goal of a package it carries: only that UNLOAD is generated
+            (any plan can be changed to unload it now and never touch it again, at no extra cost);
+          * a package lying at its goal is never loaded again (same argument);
+          * dead locations (see __init__) are never entered;
+          * UNLOAD only at key locations, and a truck inside a chain only drives on (see __init__);
+          * only the first part of the map with undelivered packages acts (see __init__);
+          * ferry trips (see __init__): while a truck is aboard a one-truck or two-port ferry, only
+            that ferry acts; an empty ferry only sails to a port where a truck stands;
+          * trucks that cannot carry any package never act;
+          * of several interchangeable trucks / ferries / packages in the same situation, only one acts
+            (the other choices lead to the same state up to the symmetry).
+        These rules fit together: the plan built in __init__ (a) / (b) can also unload each package
+        as soon as its truck reaches its goal, and a truck only reaches a goal (a key location) at
+        the end of a chain or by DISEMBARK."""
+        s = state.s
+        n, T, TF = self.n, self.T, self.TF
+        tid, fid, pid = self.truck_ids, self.ferry_ids, self.package_ids
+        weight, goal, ptype = self.weight, self.dest, self.ptype
+        children = self._children(s, n, T, TF, tid, fid, pid, weight, goal, ptype)
+        # Going straight back to the parent state is never useful: the search already expanded it
+        # with a smaller cost.
+        back, canon = state.parent, self._canon
+        return [(action, _State(t, s, canon)) for action, t in children if t != back]
 
-        truck_loaded_weight = [0] * len(self.trucks)
-        truck_cargo_signatures = [[] for _ in self.trucks]
-        for pkg_idx, truck in enumerate(package_in):
-            if truck is not None:
-                t_idx = self.truck_index[truck]
-                truck_loaded_weight[t_idx] += self.package_weights[pkg_idx]
-                truck_cargo_signatures[t_idx].append(
-                    (self.package_weights[pkg_idx], self.package_goals[pkg_idx])
-                )
-        truck_cargo_signatures = tuple(
-            tuple(sorted(signature)) for signature in truck_cargo_signatures
-        )
+    def _children(self, s, n, T, TF, tid, fid, pid, weight, goal, ptype):
+        """The (action, next tuple) pairs of `successor`, before dropping the parent."""
+        load = [0] * T
+        cargo = [[] for _ in range(T)]
+        lying_at = {}
+        for k in range(self.P):
+            v = s[TF + k]
+            if v >= n:
+                load[v - n] += weight[k]
+                cargo[v - n].append(k)
+            elif v != goal[k]:
+                lying_at.setdefault(v, []).append(k)
 
-        # 1. Truck Actions
-        processed_trucks = set()
-        for truck_index, truck in enumerate(self.trucks):
-            if active_component is not None:
-                location = truck_at[truck_index]
-                if location is None:
-                    ferry_index = self.ferry_index[truck_on[truck_index]]
-                    location = ferry_at[ferry_index]
-                if self._movement_components[location] != active_component:
+        for i in range(T):
+            location = s[i]
+            if location < n:
+                for k in cargo[i]:
+                    if goal[k] == location:
+                        index = TF + k
+                        return [(f"UNLOAD{{{pid[k]},{tid[i]}}}", s[:index] + (location,) + s[index + 1:])]
+
+        key = self.key
+        for i in self.active_trucks:
+            location = s[i]
+            if location < n and not key[location]:
+                truck = tid[i]
+                return [(f"DRIVE{{{truck},{location},{target}}}", s[:i] + (target,) + s[i + 1:])
+                        for target in self.adj[location]]
+
+        trucks, ferries = self.active_trucks, self.useful_ferries
+        if self.split:
+            part = self.part
+            current = min((part[v if v < n else (s[v - n] if s[v - n] < n else s[T + s[v - n] - n])]
+                           for v, g in zip(s[TF:], goal) if v != g), default=-1)
+            trucks = [i for i in trucks if part[s[i] if s[i] < n else s[T + s[i] - n]] == current]
+            ferries = [j for j in ferries if self.ferry_part[j] == current]
+
+        aboard = [[] for _ in range(self.F)]
+        for i in range(T):
+            if s[i] >= n:
+                aboard[s[i] - n].append(i)
+        for j in range(self.F):
+            if aboard[j] and self.one_trip[j]:
+                port = s[T + j]
+                ferry = fid[j]
+                result = [(f"DISEMBARK{{{tid[i]},{ferry}}}", s[:i] + (port,) + s[i + 1:]) for i in aboard[j]]
+                if len(aboard[j]) < self.ferry_cap[j]:
+                    result += [(f"BOARD{{{tid[i]},{ferry}}}", s[:i] + (n + j,) + s[i + 1:])
+                               for i in self.active_trucks if s[i] == port]
+                index = T + j
+                result += [(f"SAIL{{{ferry},{port},{target}}}", s[:index] + (target,) + s[index + 1:])
+                           for target in self.sail_targets[j] if target != port]
+                return result
+        symmetric = self.truck_symmetry or self.ferry_symmetry
+        if symmetric:
+            truck_sig = [(self.ttype[i], tuple(sorted(ptype[k] for k in cargo[i]))) for i in range(T)]
+            ferry_sig = [(self.ftype[j], s[T + j], tuple(sorted(truck_sig[i] for i in aboard[j])))
+                         for j in range(self.F)]
+            seen_trucks = set()
+
+        result = []
+        for i in trucks:
+            location = s[i]
+            if symmetric:
+                sig = (location, truck_sig[i])
+                if sig in seen_trucks:
                     continue
-            truck_signature = (
-                truck_at[truck_index],
-                truck_on[truck_index],
-                self.truck_capacities[truck_index],
-                truck_cargo_signatures[truck_index],
-            )
-            if truck_signature in processed_trucks:
+                seen_trucks.add(sig)
+            truck = tid[i]
+            if location >= n:
+                j = location - n
+                result.append((f"DISEMBARK{{{truck},{fid[j]}}}", s[:i] + (s[T + j],) + s[i + 1:]))
                 continue
-            processed_trucks.add(truck_signature)
-            location = truck_at[truck_index]
-            if location is not None:
-                # DRIVE
-                if any(
-                    package_in[package_index] == truck
-                    and self.package_goals[package_index] == location
-                    for package_index in range(len(self.packages))
-                ):
-                    allow_drive = False
-                else:
-                    allow_drive = True
-                if allow_drive:
-                    carries_package = any(
-                        package_in[package_index] == truck
-                        for package_index in range(len(self.packages))
-                    )
-                    useful_targets = []
-                    if carries_package:
-                        useful_targets.extend(
-                            truck_at[other_index]
-                            for other_index in range(len(self.trucks))
-                            if other_index != truck_index
-                            and truck_at[other_index] is not None
-                        )
-                    for package_index, package_goal in enumerate(self.package_goals):
-                        if package_in[package_index] == truck:
-                            useful_targets.append(package_goal)
-                        elif (
-                            package_in[package_index] is None
-                            and package_at[package_index] != package_goal
-                            and truck_loaded_weight[truck_index]
-                            + self.package_weights[package_index]
-                            <= self.truck_capacities[truck_index]
-                        ):
-                            useful_targets.append(package_at[package_index])
-                    for target in self.roads[location]:
-                        if not any(
-                            self.truck_distances[target][task]
-                            < self.truck_distances[location][task]
-                            for task in useful_targets
-                        ):
+            head, tail = s[:i], s[i + 1:]
+            for target in self.adj[location]:
+                result.append((f"DRIVE{{{truck},{location},{target}}}", head + (target,) + tail))
+            here = lying_at.get(location)
+            if here:
+                room = self.cap[i] - load[i]
+                done = set()
+                for k in here:
+                    if weight[k] <= room and ptype[k] not in done:
+                        done.add(ptype[k])
+                        index = TF + k
+                        result.append((f"LOAD{{{pid[k]},{truck}}}", s[:index] + (n + i,) + s[index + 1:]))
+            if key[location]:
+                done = set()
+                for k in cargo[i]:
+                    if ptype[k] not in done:
+                        done.add(ptype[k])
+                        index = TF + k
+                        result.append((f"UNLOAD{{{pid[k]},{truck}}}", s[:index] + (location,) + s[index + 1:]))
+            done = set()
+            for j in self.boardable[location]:
+                if s[T + j] == location and len(aboard[j]) < self.ferry_cap[j]:
+                    if symmetric:
+                        if ferry_sig[j] in done:
                             continue
-                        next_truck_at = list(truck_at)
-                        next_truck_at[truck_index] = target
-                        next_state = self._encode_state(
-                            (
-                                tuple(next_truck_at),
-                                truck_on,
-                                ferry_at,
-                                package_at,
-                                package_in,
-                            )
-                        )
-                        yield f"DRIVE{{{truck},{location},{target}}}", next_state
+                        done.add(ferry_sig[j])
+                    result.append((f"BOARD{{{truck},{fid[j]}}}", head + (n + j,) + tail))
 
-                # LOAD (Pruning: Only load packages NOT at their final goal)
-                capacity = self.truck_capacities[truck_index]
-                loaded_weight = truck_loaded_weight[truck_index]
-                load_signatures = set()
-                for package_index, package in enumerate(self.packages):
-                    curr_pkg_loc = package_at[package_index]
-                    if curr_pkg_loc == location and curr_pkg_loc != self.package_goals[package_index]:
-                        weight = self.package_weights[package_index]
-                        if loaded_weight + weight <= capacity:
-                            signature = (
-                                weight,
-                                self.package_goals[package_index],
-                                curr_pkg_loc,
-                            )
-                            if signature in load_signatures:
-                                continue
-                            load_signatures.add(signature)
-                            next_package_at = list(package_at)
-                            next_package_in = list(package_in)
-                            next_package_at[package_index] = None
-                            next_package_in[package_index] = truck
-                            next_state = self._encode_state(
-                                (
-                                    truck_at,
-                                    truck_on,
-                                    ferry_at,
-                                    tuple(next_package_at),
-                                    tuple(next_package_in),
-                                )
-                            )
-                            yield f"LOAD{{{package},{truck}}}", next_state
+        # An empty ferry only sails to a port where a truck stands: its next action must be a BOARD
+        # there, and the SAIL commutes with every action not on this ferry, so it can wait until then.
+        standing = {s[i] for i in self.active_trucks if s[i] < n}
+        done = set()
+        for j in ferries:
+            port = s[T + j]
+            if symmetric:
+                if ferry_sig[j] in done:
+                    continue
+                done.add(ferry_sig[j])
+            index = T + j
+            head, tail = s[:index], s[index + 1:]
+            for target in self.sail_targets[j]:
+                if target != port and (aboard[j] or target in standing):
+                    result.append((f"SAIL{{{fid[j]},{port},{target}}}", head + (target,) + tail))
+        return result
 
-                # UNLOAD (Full freedom: Allow unloading anywhere to support optimal relay strategies)
-                unload_signatures = set()
-                for package_index, package in enumerate(self.packages):
-                    if package_in[package_index] == truck:
-                        signature = (
-                            self.package_weights[package_index],
-                            self.package_goals[package_index],
-                        )
-                        if signature in unload_signatures:
-                            continue
-                        unload_signatures.add(signature)
-                        if (
-                            location != self.package_goals[package_index]
-                            and not any(
-                                other_index != truck_index
-                                and truck_at[other_index] == location
-                                for other_index in range(len(self.trucks))
-                            )
-                            and not (self.ferries and location in self.all_ports)
-                        ):
-                            continue
-                        next_package_at = list(package_at)
-                        next_package_in = list(package_in)
-                        next_package_at[package_index] = location
-                        next_package_in[package_index] = None
-                        next_state = self._encode_state(
-                            (
-                                truck_at,
-                                truck_on,
-                                ferry_at,
-                                tuple(next_package_at),
-                                tuple(next_package_in),
-                            )
-                        )
-                        yield f"UNLOAD{{{package},{truck}}}", next_state
-
-                # BOARD
-                processed_board_ferries = set()
-                for ferry_index, ferry in enumerate(self.ferries):
-                    if location == ferry_at[ferry_index]:
-                        ferry_signature = (
-                            self.ferry_types[ferry_index],
-                            ferry_at[ferry_index],
-                            tuple(
-                                index
-                                for index, aboard in enumerate(truck_on)
-                                if aboard == ferry
-                            ),
-                        )
-                        if ferry_signature in processed_board_ferries:
-                            continue
-                        processed_board_ferries.add(ferry_signature)
-                        if any(
-                            package_in[package_index] == truck
-                            and self.package_goals[package_index] == location
-                            for package_index in range(len(self.packages))
-                        ):
-                            continue
-                        aboard = sum(on == ferry for on in truck_on)
-                        if aboard < self.game["Ferries"][ferry][2]:
-                            useful_targets = [
-                                package_at[package_index]
-                                for package_index in range(len(self.packages))
-                                if package_in[package_index] is None
-                                and package_at[package_index]
-                                != self.package_goals[package_index]
-                                and truck_loaded_weight[truck_index]
-                                    + self.package_weights[package_index]
-                                    <= self.truck_capacities[truck_index]
-                            ]
-                            useful_targets.extend(
-                                self.package_goals[package_index]
-                                for package_index in range(len(self.packages))
-                                if package_in[package_index] == truck
-                            )
-                            useful_targets.extend(
-                                other_location
-                                for other_index, other_location in enumerate(truck_at)
-                                if other_index != truck_index
-                                and other_location is not None
-                            )
-                            if not any(
-                                self.truck_distances[port][task]
-                                < self.truck_distances[location][task]
-                                for port in self.ferry_served_ports[ferry_index]
-                                for task in useful_targets
-                            ):
-                                continue
-                            next_truck_at = list(truck_at)
-                            next_truck_on = list(truck_on)
-                            next_truck_at[truck_index] = None
-                            next_truck_on[truck_index] = ferry
-                            next_state = self._encode_state(
-                                (
-                                    tuple(next_truck_at),
-                                    tuple(next_truck_on),
-                                    ferry_at,
-                                    package_at,
-                                    package_in,
-                                )
-                            )
-                            yield f"BOARD{{{truck},{ferry}}}", next_state
-            else:
-                # DISEMBARK
-                ferry = truck_on[truck_index]
-                ferry_index = self.ferry_index[ferry]
-                location = ferry_at[ferry_index]
-                next_truck_at = list(truck_at)
-                next_truck_on = list(truck_on)
-                next_truck_at[truck_index] = location
-                next_truck_on[truck_index] = None
-                next_state = self._encode_state(
-                    (
-                        tuple(next_truck_at),
-                        tuple(next_truck_on),
-                        ferry_at,
-                        package_at,
-                        package_in,
-                    )
-                )
-                yield f"DISEMBARK{{{truck},{ferry}}}", next_state
-
-        # 2. Ferry Actions (SAIL) - Full unconstrained generation to guarantee 100% optimality
-        processed_sail_ferries = set()
-        for ferry_index, ferry in enumerate(self.ferries):
-            source = ferry_at[ferry_index]
-            if (
-                active_component is not None
-                and self._movement_components[source] != active_component
-            ):
-                continue
-            passengers = [
-                truck_index
-                for truck_index, aboard in enumerate(truck_on)
-                if aboard == ferry
-            ]
-            ferry_signature = (
-                self.ferry_types[ferry_index],
-                source,
-                tuple(passengers),
-            )
-            if ferry_signature in processed_sail_ferries:
-                continue
-            processed_sail_ferries.add(ferry_signature)
-            if any(
-                package_in[package_index] is not None
-                and self.truck_index[package_in[package_index]] in passengers
-                and self.package_goals[package_index] == source
-                for package_index in range(len(self.packages))
-            ):
-                continue
-            for target in self.ferry_served_ports[ferry_index]:
-                if target != source:
-                    if not passengers and target not in truck_at:
-                        continue
-                    if passengers:
-                        useful_targets = {
-                            package_at[package_index]
-                            for package_index in range(len(self.packages))
-                            if package_in[package_index] is None
-                            and package_at[package_index]
-                            != self.package_goals[package_index]
-                            and any(
-                            truck_loaded_weight[passenger]
-                            + self.package_weights[package_index]
-                            <= self.truck_capacities[passenger]
-                            for passenger in passengers
-                            )
-                        }
-                        useful_targets.update(
-                            self.package_goals[package_index]
-                            for package_index in range(len(self.packages))
-                            if package_in[package_index] is not None
-                            and self.truck_index[package_in[package_index]]
-                            in passengers
-                        )
-                        useful_targets.update(
-                            location
-                            for truck_index, location in enumerate(truck_at)
-                            if truck_index not in passengers and location is not None
-                        )
-                        if not any(
-                            self.truck_distances[target][task]
-                            < self.truck_distances[source][task]
-                            for task in useful_targets
-                        ):
-                            continue
-                    next_ferry_at = list(ferry_at)
-                    next_ferry_at[ferry_index] = target
-                    next_state = self._encode_state(
-                        (
-                            truck_at,
-                            truck_on,
-                            tuple(next_ferry_at),
-                            package_at,
-                            package_in,
-                        )
-                    )
-                    yield f"SAIL{{{ferry},{source},{target}}}", next_state
-    
     def goal_test(self, state):
-        _, _, _, package_at, package_in = self._decode_state(state)
-        return package_at == self.package_goals and all(
-            truck is None for truck in package_in
-        )
+        """ given a state, checks if this is the goal state, compares to the created goal state returns True/False"""
+        return state.s[self.TF:] == self.dest
+
+    # ------------------------------------------------------------------ heuristic
 
     def h_astar(self, node):
-        tie_breaker = 0.999 * node.path_cost / (node.path_cost + 1)
-        cached = self._heuristic_cache.get(node.state)
-        if cached is not None:
-            return cached - tie_breaker
+        """ This is the heuristic. It gets a node (not a state)
+        and returns a goal distance estimate.
 
-        truck_at, truck_on, ferry_at, package_at, package_in = self._decode_state(
-            node.state
-        )
-        
-        t_locs = []
-        truck_aboard = []
-        for t_idx in range(self.num_trucks):
-            loc = truck_at[t_idx]
-            if loc is not None:
-                t_locs.append(loc)
-                truck_aboard.append(False)
+        Admissible: every plan's cost splits into LOAD/UNLOAD actions, DRIVE actions, and
+        BOARD/SAIL/DISEMBARK actions. _heuristic adds a lower bound on each of these disjoint groups
+        (or takes one lower bound on all the movement together), so it never exceeds the true cost."""
+        s = node.state.s
+        value = self._h_cache.get(s)
+        if value is None:
+            for cache in (self._h_cache, self._bridge_cache, self._cut_cache, self._bridge_paths):
+                if len(cache) >= CACHE_LIMIT:
+                    cache.clear()
+            value = self._h_cache[s] = self._heuristic(s)
+        return value
+
+    def _loads(self, count, total, big):
+        """Fewest truckloads that can hold `count` packages of total weight `total`, `big` of them
+        heavier than half of the largest truck (no two of those fit in one truck)."""
+        if count <= 1:
+            return count
+        return max(_ceil_div(total, self.max_cap), big, _ceil_div(count, self.max_count))
+
+    def _heuristic(self, s):
+        """h = (1) LOAD/UNLOAD
+             + max( (A) one package's movement,
+                    (4) bridge DRIVEs (+ hand-over LOAD/UNLOAD)
+                      + max( (B) one package's movement without bridge DRIVEs,
+                             (2) other DRIVEs + max((3) hops, (5) cuts, (C) one package's ferry use) ) ).
+        The parts that are added count different actions, each part is a lower bound on its actions
+        in any plan, and a max of lower bounds is a lower bound, so h is admissible."""
+        n, T, TF = self.n, self.T, self.TF
+        fpos = s[T:TF]
+        location = [0] * T          # where the truck is (the ferry's port while aboard)
+        node_of = [0] * T           # its node in the distance tables
+        aboard = 0
+        for i in range(T):
+            p = s[i]
+            if p < n:
+                location[i] = node_of[i] = p
             else:
-                f_idx = self.ferry_index[truck_on[t_idx]]
-                t_locs.append(ferry_at[f_idx])
-                truck_aboard.append(True)
+                port = fpos[p - n]
+                location[i] = port
+                node = self.aboard_node[p - n][port]
+                node_of[i] = node if node >= 0 else port    # a ferry that never sails: as if off it
+                aboard += 1
 
-        def truck_distance_to(t_idx, destination):
-            if not truck_aboard[t_idx]:
-                source = truck_at[t_idx]
+        move, off_bridge, drive, ferry = (self.dist_move, self.dist_off_bridge,
+                                          self.dist_drive, self.dist_ferry)
+        weight, goal, hops = self.weight, self.dest, self.hops
+
+        # (1) LOAD/UNLOAD: a package inside a truck needs >= 1 UNLOAD, a lying one LOAD + UNLOAD.
+        handling = 0
+        # (A), (B), (C), and the one-package part of (2): per-package bounds on movement. The truck that
+        # first loads the package must reach it, then the package is carried along some route to its
+        # goal. These are different actions, so (distance of the nearest truck able to carry it) +
+        # (distance to the goal) is a lower bound, in each of four ways of counting the movement:
+        # all of it, all but bridge DRIVEs, only non-bridge DRIVEs, only BOARD / SAIL / DISEMBARK.
+        one_move = one_off_bridge = one_drive = one_ferry = 0
+        drive_weighted = drive_count = hop_weighted = hop_count = 0
+        pending = []                # (weight, location, goal, is lying, ferry of its truck or -1, its truck or -1)
+        pending_ids = []
+        for k in range(self.P):
+            v = s[TF + k]
+            g = goal[k]
+            w = weight[k]
+            if v < n:
+                if v == g:
+                    continue
+                handling += 2
+                a_move = a_off = a_drive = a_ferry = INF
+                for i in self.carriers[k]:
+                    t = node_of[i]
+                    if move[t][v] < a_move:
+                        a_move = move[t][v]
+                    if off_bridge[t][v] < a_off:
+                        a_off = off_bridge[t][v]
+                    if drive[t][v] < a_drive:
+                        a_drive = drive[t][v]
+                    if ferry[t][v] < a_ferry:
+                        a_ferry = ferry[t][v]
+                here = where = v
+                pending.append((w, v, g, True, -1, -1))
+                pending_ids.append(k)
             else:
-                ferry_idx = self.ferry_index[truck_on[t_idx]]
-                source = self._onboard_nodes[ferry_idx, ferry_at[ferry_idx]]
-            return self._transport_distances[source][destination]
-                
-        handling_actions = 0
-        longest_required_travel = 0
-        total_delivery_travel = 0
-        total_delivery_action_cost = 0
-        total_weighted_delivery_cost = 0
-        total_package_road_moves = 0
-        total_weighted_package_road_moves = 0
-        total_package_sail_moves = 0
-        total_weighted_package_sail_moves = 0
-        ferry_required_package_counts = [0] * len(self.ferries)
-        ferry_required_package_weights = [0] * len(self.ferries)
-        ferry_required_board_counts = [0] * len(self.ferries)
-        ferry_required_board_weights = [0] * len(self.ferries)
-        ferry_required_for_pickup = [False] * len(self.ferries)
-        ferry_required_board_components = [
-            set() for _ in self.ferries
-        ]
-        ferry_required_goal_components = [
-            set() for _ in self.ferries
-        ]
-        ferry_required_pairs = [{} for _ in self.ferries]
-        ferry_group_package_counts = [0] * len(
-            self._locations_without_ferry_groups
-        )
-        ferry_group_package_weights = [0] * len(
-            self._locations_without_ferry_groups
-        )
-        ferry_group_board_counts = [0] * len(
-            self._locations_without_ferry_groups
-        )
-        ferry_group_board_weights = [0] * len(
-            self._locations_without_ferry_groups
-        )
-        ferry_group_required_for_pickup = [False] * len(
-            self._locations_without_ferry_groups
-        )
-        ferry_group_board_components = [
-            set() for _ in self._locations_without_ferry_groups
-        ]
-        ferry_group_goal_components = [
-            set() for _ in self._locations_without_ferry_groups
-        ]
-        ferry_group_pairs = [
-            {} for _ in self._locations_without_ferry_groups
-        ]
-        ferry_group_carriers = [
-            set() for _ in self._locations_without_ferry_groups
-        ]
+                i = v - n
+                handling += 1
+                a_move = a_off = a_drive = a_ferry = 0
+                here = node_of[i]
+                where = location[i]
+                pending.append((w, where, g, False, s[i] - n if s[i] >= n else -1, i))
+                pending_ids.append(k)
+            if a_move + move[here][g] > one_move:
+                one_move = a_move + move[here][g]
+            if a_off + off_bridge[here][g] > one_off_bridge:
+                one_off_bridge = a_off + off_bridge[here][g]
+            if a_drive + drive[here][g] > one_drive:
+                one_drive = a_drive + drive[here][g]
+            if a_ferry + ferry[here][g] > one_ferry:
+                one_ferry = a_ferry + ferry[here][g]
+            d = drive[here][g]
+            drive_weighted += w * d
+            drive_count += d
+            d = hops[where][g]
+            hop_weighted += w * d
+            hop_count += d
+        if not pending:
+            return 0
+        if one_move == INF:
+            return INF              # some package can never be delivered
 
-        for p_idx, goal in enumerate(self.package_goals):
-            p_in = package_in[p_idx]
-            if p_in is None:
-                p_loc = package_at[p_idx]
-                source_location = p_loc
-                total_delivery_travel += self.movement_distances[p_loc][goal]
-                action_distance = self._transport_distances[p_loc][goal]
-            else:
-                t_idx = self.truck_index[p_in]
-                source_location = t_locs[t_idx]
-                total_delivery_travel += self.movement_distances[t_locs[t_idx]][goal]
-                action_distance = truck_distance_to(t_idx, goal)
-            weight = self.package_weights[p_idx]
-            road_moves = self.package_road_distances[source_location][goal]
-            sail_moves = self.package_sail_distances[source_location][goal]
-            total_package_road_moves += road_moves
-            total_weighted_package_road_moves += weight * road_moves
-            total_package_sail_moves += sail_moves
-            total_weighted_package_sail_moves += weight * sail_moves
-            for ferry_index, component in enumerate(
-                self._locations_without_ferry
-            ):
-                if component[source_location] != component[goal]:
-                    ferry_required_package_counts[ferry_index] += 1
-                    ferry_required_package_weights[ferry_index] += weight
-                    ferry_required_goal_components[ferry_index].add(
-                        component[goal]
-                    )
-                    pair = (
-                        component[source_location],
-                        component[goal],
-                    )
-                    pair_count, pair_weight = ferry_required_pairs[
-                        ferry_index
-                    ].get(pair, (0, 0))
-                    ferry_required_pairs[ferry_index][pair] = (
-                        pair_count + 1,
-                        pair_weight + weight,
-                    )
-                    if not (
-                        p_in is not None
-                        and truck_on[self.truck_index[p_in]]
-                        == self.ferries[ferry_index]
-                    ):
-                        ferry_required_board_counts[ferry_index] += 1
-                        ferry_required_board_weights[ferry_index] += weight
-                        ferry_required_board_components[ferry_index].add(
-                            component[source_location]
-                        )
-                if (
-                    p_in is None
-                    and source_location != goal
-                    and not any(
-                        component[truck_location]
-                        == component[source_location]
-                        for truck_location in t_locs
-                    )
-                ):
-                    ferry_required_for_pickup[ferry_index] = True
-            for group_index, (_, component, ferry_indices) in enumerate(
-                self._locations_without_ferry_groups
-            ):
-                if component[source_location] != component[goal]:
-                    ferry_group_package_counts[group_index] += 1
-                    ferry_group_package_weights[group_index] += weight
-                    ferry_group_goal_components[group_index].add(
-                        component[goal]
-                    )
-                    pair = (
-                        component[source_location],
-                        component[goal],
-                    )
-                    pair_count, pair_weight = ferry_group_pairs[
-                        group_index
-                    ].get(pair, (0, 0))
-                    ferry_group_pairs[group_index][pair] = (
-                        pair_count + 1,
-                        pair_weight + weight,
-                    )
-                    if p_in is not None:
-                        ferry_group_carriers[group_index].add(p_in)
-                    if not (
-                        p_in is not None
-                        and any(
-                            truck_on[self.truck_index[p_in]]
-                            == self.ferries[ferry_index]
-                            for ferry_index in ferry_indices
-                        )
-                    ):
-                        ferry_group_board_counts[group_index] += 1
-                        ferry_group_board_weights[group_index] += weight
-                        ferry_group_board_components[group_index].add(
-                            component[source_location]
-                        )
-                if (
-                    p_in is None
-                    and source_location != goal
-                    and not any(
-                        component[truck_location]
-                        == component[source_location]
-                        for truck_location in t_locs
-                    )
-                ):
-                    ferry_group_required_for_pickup[group_index] = True
-            total_delivery_action_cost += action_distance
-            total_weighted_delivery_cost += weight * action_distance
+        # (2) DRIVE on non-bridge roads: one package's route, or all the packages' routes, as one
+        # DRIVE carries at most max_cap weight and at most max_count packages.
+        drives = max(one_drive, _ceil_div(drive_weighted, self.max_cap), _ceil_div(drive_count, self.max_count))
+        bridges = 0
+        if self.n_bridges:
+            # depends only on where the trucks and the packages are (not on the ferries)
+            key = (tuple(location), tuple((p[1], p[5]) for p in pending), tuple(pending_ids))
+            bridges = self._bridge_cache.get(key)
+            if bridges is None:
+                bridges = self._bridge_cache[key] = self._bridge_drives(pending, location)
 
-            if p_in is None:
-                p_loc = package_at[p_idx]
-                if p_loc != goal:
-                    min_d_reach = min(
-                        (
-                            truck_distance_to(t_idx, p_loc)
-                            for t_idx in range(self.num_trucks)
-                        ),
-                        default=0,
-                    )
-                    required_travel = (
-                        min_d_reach + self._transport_distances[p_loc][goal]
-                    )
-                    handling_actions += 2
-                    longest_required_travel = max(
-                        longest_required_travel, required_travel
-                    )
-            else:
-                t_idx = self.truck_index[p_in]
-                required_travel = min(
-                    (
-                        truck_distance_to(other_idx, goal)
-                        for other_idx in range(self.num_trucks)
-                    ),
-                    default=float("inf"),
-                )
-                handling_actions += 1
-                longest_required_travel = max(
-                    longest_required_travel, required_travel
-                )
+        # (3) BOARD/SAIL/DISEMBARK, by ferry hops: each trip aboard a ferry ends with a DISEMBARK and,
+        # unless the truck is aboard now, starts with a BOARD, and moves at most one truckload one hop;
+        # each SAIL moves at most max_ferry_cap truckloads one hop.
+        ferries = one_ferry
+        if hop_count:
+            trips = max(_ceil_div(hop_weighted, self.max_cap), _ceil_div(hop_count, self.max_count))
+            sails = max(_ceil_div(hop_weighted, self.max_cap * self.max_ferry_cap),
+                        _ceil_div(hop_count, self.max_count * self.max_ferry_cap))
+            ferries = max(ferries, max(trips - aboard, 0) + trips + 3 * sails)
+        if self.ferry_partitions:
+            # depends only on the islands of the trucks, ferries and packages (cut components are
+            # unions of islands), on which ferry carries each truck, and on which packages lie
+            island = self.island
+            key = (tuple(island[x] for x in location), tuple(x - n if x >= n else -1 for x in s[:T]),
+                   tuple(island[x] for x in fpos),
+                   tuple((island[p[1]], p[3], p[4]) for p in pending), tuple(pending_ids))
+            cuts = self._cut_cache.get(key)
+            if cuts is None:
+                cuts = self._cut_cache[key] = self._ferry_cuts(s, pending, location)
+            ferries = max(ferries, cuts)
+        # `bridges` may include 2t extra LOAD/UNLOAD (see _bridge_drives); those are not movement,
+        # so the sum below still counts disjoint groups of actions.
+        return handling + max(one_move, bridges + max(one_off_bridge, drives + ferries))
 
-        movement_bound = (
-            math.ceil(total_delivery_travel / self.max_packages_per_move)
-            if math.isfinite(total_delivery_travel)
-            else float("inf")
-        )
-        action_movement_bound = (
-            math.ceil(
-                total_delivery_action_cost / self.max_packages_per_move
-            )
-            if math.isfinite(total_delivery_action_cost)
-            else float("inf")
-        )
-        weighted_movement_bound = (
-            math.ceil(total_weighted_delivery_cost / self.max_weight_per_move)
-            if math.isfinite(total_weighted_delivery_cost)
-            else float("inf")
-        )
-        road_movement_bound = max(
-            (
-                math.ceil(
-                    total_package_road_moves / self.max_packages_per_truck
-                )
-                if math.isfinite(total_package_road_moves)
-                else float("inf")
-            ),
-            (
-                math.ceil(
-                    total_weighted_package_road_moves
-                    / self.max_weight_per_truck
-                )
-                if math.isfinite(total_weighted_package_road_moves)
-                else float("inf")
-            ),
-        )
-        if total_package_sail_moves:
-            if self.max_packages_per_sail == 0 or self.max_weight_per_sail == 0:
-                ferry_action_bound = float("inf")
-            else:
-                ferry_action_bound = 3 * max(
-                    math.ceil(
-                        total_package_sail_moves / self.max_packages_per_sail
-                    ),
-                    math.ceil(
-                        total_weighted_package_sail_moves
-                        / self.max_weight_per_sail
-                    ),
-                )
-        else:
-            ferry_action_bound = 0
-        ferry_specific_movement_bound = 0
-        for ferry_index, package_count in enumerate(ferry_required_package_counts):
-            if package_count == 0 and not ferry_required_for_pickup[ferry_index]:
-                continue
-            package_capacity = self.ferry_packages_per_move[ferry_index]
-            weight_capacity = self.ferry_weights_per_move[ferry_index]
-            ferry = self.ferries[ferry_index]
-            if (
-                self.game["Ferries"][ferry][2] == 0
-                or (
-                    package_count
-                    and (package_capacity == 0 or weight_capacity == 0)
-                )
-            ):
-                ferry_specific_movement_bound = float("inf")
-                break
-            package_sails = (
-                max(
-                    math.ceil(package_count / package_capacity),
-                    math.ceil(
-                        ferry_required_package_weights[ferry_index]
-                        / weight_capacity
-                    ),
-                    len(ferry_required_goal_components[ferry_index]),
-                    sum(
-                        max(
-                            math.ceil(pair_count / package_capacity),
-                            math.ceil(pair_weight / weight_capacity),
-                        )
-                        for pair_count, pair_weight in
-                        ferry_required_pairs[ferry_index].values()
-                    ),
-                )
-                if package_count
-                else 0
-            )
-            (
-                route_sails,
-                carrier_repositions,
-                carrier_truck_deficit,
-            ) = _sail_count_with_reposition(
-                ferry_required_pairs[ferry_index],
-                package_capacity,
-                weight_capacity,
-                (ferry_index,),
-                self.game["Ferries"][ferry][2],
-                self._locations_without_ferry[ferry_index],
-                ferry_at,
-                t_locs,
-            )
-            package_sails = max(package_sails, route_sails)
-            board_actions = max(
-                math.ceil(
-                    ferry_required_board_counts[ferry_index]
-                    / self.max_packages_per_truck
-                ),
-                math.ceil(
-                    ferry_required_board_weights[ferry_index]
-                    / self.max_weight_per_truck
-                ),
-                len(ferry_required_board_components[ferry_index]),
-            )
-            disembark_actions = max(
-                math.ceil(package_count / self.max_packages_per_truck),
-                math.ceil(
-                    ferry_required_package_weights[ferry_index]
-                    / self.max_weight_per_truck
-                ),
-                len(ferry_required_goal_components[ferry_index]),
-            )
-            disembark_actions += carrier_repositions
-            if carrier_truck_deficit:
-                disembark_actions += (
-                    carrier_truck_deficit - carrier_repositions
-                )
-                if not any(on == ferry for on in truck_on):
-                    board_actions += 1
-            if ferry_required_for_pickup[ferry_index]:
-                if not any(on == ferry for on in truck_on):
-                    board_actions = max(board_actions, 1)
-                disembark_actions = max(disembark_actions, 1)
-                package_sails = max(package_sails, 1)
-            ferry_specific_movement_bound += (
-                board_actions
-                + 3 * max(
-                    package_sails,
-                    int(ferry_required_for_pickup[ferry_index]),
-                )
-                + disembark_actions
-            )
-        ferry_group_movement_bound = 0
-        for group_index, (mask, _, ferry_indices) in enumerate(
-            self._locations_without_ferry_groups
-        ):
-            package_count = ferry_group_package_counts[group_index]
-            access_required = ferry_group_required_for_pickup[group_index]
-            if package_count == 0 and not access_required:
-                continue
-            package_capacity = max(
-                self.ferry_packages_per_move[ferry_index]
-                for ferry_index in ferry_indices
-            )
-            weight_capacity = max(
-                self.ferry_weights_per_move[ferry_index]
-                for ferry_index in ferry_indices
-            )
-            if (
-                all(
-                    self.game["Ferries"][self.ferries[ferry_index]][2] == 0
-                    for ferry_index in ferry_indices
-                )
-                or (
-                    package_count
-                    and (package_capacity == 0 or weight_capacity == 0)
-                )
-            ):
-                ferry_group_movement_bound = float("inf")
-                break
-            package_sails = (
-                max(
-                    math.ceil(package_count / package_capacity),
-                    math.ceil(
-                        ferry_group_package_weights[group_index]
-                        / weight_capacity
-                    ),
-                    len(ferry_group_goal_components[group_index]),
-                    sum(
-                        max(
-                            math.ceil(pair_count / package_capacity),
-                            math.ceil(pair_weight / weight_capacity),
-                        )
-                        for pair_count, pair_weight in
-                        ferry_group_pairs[group_index].values()
-                    ),
-                )
-                if package_count
-                else 0
-            )
-            carrier_repositions = 0
-            carrier_truck_deficit = 0
-            if all(
-                self.ferry_types[ferry_index]
-                == self.ferry_types[ferry_indices[0]]
-                for ferry_index in ferry_indices
-            ):
-                (
-                    route_sails,
-                    carrier_repositions,
-                    carrier_truck_deficit,
-                ) = _sail_count_with_reposition(
-                    ferry_group_pairs[group_index],
-                    package_capacity,
-                    weight_capacity,
-                    ferry_indices,
-                    max(
-                        self.game["Ferries"][self.ferries[ferry_index]][2]
-                        for ferry_index in ferry_indices
-                    ),
-                    component,
-                    ferry_at,
-                    t_locs,
-                )
-                package_sails = max(package_sails, route_sails)
-            board_actions = max(
-                math.ceil(
-                    ferry_group_board_counts[group_index]
-                    / self.max_packages_per_truck
-                ),
-                math.ceil(
-                    ferry_group_board_weights[group_index]
-                    / self.max_weight_per_truck
-                ),
-                len(ferry_group_board_components[group_index]),
-            )
-            disembark_actions = max(
-                math.ceil(package_count / self.max_packages_per_truck),
-                math.ceil(
-                    ferry_group_package_weights[group_index]
-                    / self.max_weight_per_truck
-                ),
-                len(ferry_group_goal_components[group_index]),
-            )
-            disembark_actions += carrier_truck_deficit
-            if carrier_truck_deficit and not any(
-                truck_on[self.truck_index[truck]] in
-                {self.ferries[ferry_index] for ferry_index in ferry_indices}
-                for truck in self.trucks
-            ):
-                board_actions += 1
-            if access_required:
-                if not any(
-                    truck_on[self.truck_index[truck]] in
-                    {self.ferries[ferry_index] for ferry_index in ferry_indices}
-                    for truck in self.trucks
-                ):
-                    board_actions = max(board_actions, 1)
-                disembark_actions = max(disembark_actions, 1)
-                package_sails = max(package_sails, 1)
-            consolidation_actions = 2 * max(
-                0,
-                len(ferry_group_carriers[group_index]) - package_sails,
-            )
-            ferry_group_movement_bound = max(
-                ferry_group_movement_bound,
-                board_actions
-                + 3 * package_sails
-                + disembark_actions
-                + consolidation_actions,
-            )
-        ferry_action_bound = max(
-            ferry_action_bound,
-            ferry_specific_movement_bound,
-            ferry_group_movement_bound,
-        )
+    def _paths(self, here, goal):
+        """The bridges a package crosses toward their far side, and back, going from here to goal."""
+        key = (here, goal)
+        paths = self._bridge_paths.get(key)
+        if paths is None:
+            far_here, far_goal = set(self.far_side[here]), set(self.far_side[goal])
+            paths = (tuple(b for b in self.far_side[goal] if b not in far_here),
+                     tuple(b for b in self.far_side[here] if b not in far_goal))
+            self._bridge_paths[key] = paths
+        return paths
 
-        travel_bound = max(
-            longest_required_travel,
-            movement_bound,
-            action_movement_bound,
-            weighted_movement_bound,
-            road_movement_bound + ferry_action_bound,
-        )
-        package_sources = []
-        for package_index, truck in enumerate(package_in):
-            if truck is None:
-                package_sources.append(package_at[package_index])
-                continue
-            truck_index = self.truck_index[truck]
-            ferry = truck_on[truck_index]
-            if ferry is None:
-                package_sources.append(truck_at[truck_index])
-            else:
-                ferry_index = self.ferry_index[ferry]
-                package_sources.append(
-                    self._ferry_state_nodes[
-                        ferry_index, ferry_at[ferry_index]
-                    ]
-                )
-        # A movement action traverses one graph edge, so disjoint bridge bounds add.
-        truck_source_mask = 0
-        for truck_index in range(self.num_trucks):
-            if truck_at[truck_index] is not None:
-                source = truck_at[truck_index]
-            else:
-                ferry_index = self.ferry_index[truck_on[truck_index]]
-                source = self._ferry_state_nodes[
-                    ferry_index, ferry_at[ferry_index]
-                ]
-            truck_source_mask |= 1 << source
+    def _bridge_drives(self, pending, location):
+        """(4) DRIVE on bridges, plus extra LOAD/UNLOAD for handing packages between trucks.
+        A bridge splits the map into a near side and a far side. Let `a` be the truck crossings
+        toward the far side and `b` back. Then:
+          a >= truckloads needed for the packages that must cross toward the far side
+               (and >= 1 if a lying package on the far side has no truck there able to carry it),
+          b >= the same for the other direction,
+          a - b <= trucks now on the near side, b - a <= trucks now on the far side
+               (each truck ends on one side).
+        Each crossing is a DRIVE on that road, so the smallest a + b, summed over the bridges,
+        counts different actions.
+        Handing over: a truck now carrying a package that must cross toward the far side either
+        crosses itself, or one of its packages is unloaded and loaded again (2 more LOAD/UNLOAD than
+        counted in (1)). One crossing is one truck, so with t packages handed over in the whole plan,
+        a >= (trucks now carrying such packages) - t on every bridge (the same for b). The result is
+        the smallest 2t + (sum of a + b) over t."""
+        nb = self.n_bridges
+        half = self.max_cap
+        count_to = [0] * nb
+        total_to = [0] * nb
+        big_to = [0] * nb
+        count_back = [0] * nb
+        total_back = [0] * nb
+        big_back = [0] * nb
+        carried_to = [0] * nb        # bitmask of trucks carrying packages that cross toward far
+        carried_back = [0] * nb
+        touched = set()
+        far_mask = self.far_mask
+        need_far = need_near = 0     # bitmasks: the far / near side needs a truck that is not there
+        for w, here, g, is_lying, _, carrier in pending:
+            to, back = self._paths(here, g)
+            big = 2 * w > half
+            for b in to:
+                count_to[b] += 1
+                total_to[b] += w
+                big_to[b] += big
+            for b in back:
+                count_back[b] += 1
+                total_back[b] += w
+                big_back[b] += big
+            touched.update(to)
+            touched.update(back)
+            if carrier >= 0:
+                bit = 1 << carrier
+                for b in to:
+                    carried_to[b] |= bit
+                for b in back:
+                    carried_back[b] |= bit
+            if is_lying:
+                some = 0
+                every = -1
+                for i in self.active_trucks:
+                    if self.cap[i] >= w:
+                        m = far_mask[location[i]]
+                        some |= m
+                        every &= m
+                need_far |= far_mask[here] & ~some
+                if every != -1:
+                    need_near |= every & ~far_mask[here]
+        needs = need_far | need_near
+        b = 0
+        while needs:
+            if needs & 1:
+                touched.add(b)
+            needs >>= 1
+            b += 1
 
-        service_locations = set()
-        for package_index, goal in enumerate(self.package_goals):
-            if package_in[package_index] is None:
-                location = package_at[package_index]
-                if location != goal:
-                    service_locations.update((location, goal))
-            else:
-                service_locations.add(goal)
-        service_location_mask = 0
-        for location in service_locations:
-            service_location_mask |= 1 << location
+        far_count = [0] * nb
+        for i in self.active_trucks:
+            for b in self.far_side[location[i]]:
+                far_count[b] += 1
+        trucks = len(self.active_trucks)
+        loads = self._loads
+        edges = []                   # (a, b, trucks carrying toward far, back, near trucks, far trucks)
+        most = 0
+        for b in touched:
+            a = loads(count_to[b], total_to[b], big_to[b])
+            c = loads(count_back[b], total_back[b], big_back[b])
+            bit = 1 << b
+            if need_far & bit and a < 1:
+                a = 1
+            if need_near & bit and c < 1:
+                c = 1
+            k_to = bin(carried_to[b]).count("1")
+            k_back = bin(carried_back[b]).count("1")
+            most = max(most, k_to - a, k_back - c)
+            far_trucks = far_count[b]
+            edges.append((a, c, k_to, k_back, trucks - far_trucks, far_trucks))
+        best = INF
+        for t in range(max(most, 0) + 1):
+            total = 2 * t
+            for a, c, k_to, k_back, near_trucks, far_trucks in edges:
+                if k_to - t > a:
+                    a = k_to - t
+                if k_back - t > c:
+                    c = k_back - t
+                if a - c > near_trucks:
+                    c = a - near_trucks
+                elif c - a > far_trucks:
+                    a = c - far_trucks
+                total += a + c
+            if total < best:
+                best = total
+        return best
 
-        bridge_travel = 0
-        road_bridge_travel = 0
-        bridge_crossings = [[0, 0] for _ in self._transport_bridges]
-        bridge_crossing_weights = [[0, 0] for _ in self._transport_bridges]
-        for package_index, source in enumerate(package_sources):
-            source_to_outside, outside_to_goal = self._bridge_crossings[source][
-                self.package_goals[package_index]
-            ]
-            for direction, crossing_mask in enumerate(
-                (source_to_outside, outside_to_goal)
-            ):
-                weight = self.package_weights[package_index]
-                while crossing_mask:
-                    bridge_bit = crossing_mask & -crossing_mask
-                    bridge_index = bridge_bit.bit_length() - 1
-                    bridge_crossings[bridge_index][direction] += 1
-                    bridge_crossing_weights[bridge_index][direction] += weight
-                    crossing_mask ^= bridge_bit
+    def _ferry_cuts(self, s, pending, location):
+        """(5) BOARD + SAIL + DISEMBARK by cuts. For a set G of ferries, cut the map into the
+        components that remain without G. For a component C:
+          into(C) = packages whose goal is in C but are now outside it, out(C) the reverse.
+          * Each truckload of into(C) arrives on a G ferry and is followed by a DISEMBARK in C (its
+            packages are unloaded in C before the truck leaves C again); +1 if a lying package in C
+            has no able truck in C.
+          * Each truckload of out(C) leaves C in a truck that loaded it in C. Apart from one trip
+            per truck now in C, such a truck arrived in C on a G ferry before loading, so it
+            disembarked in C: DISEMBARKs in C >= truckloads of out(C) - trucks now in C.
+          * Each truckload of out(C) (not already aboard a G ferry) starts with a BOARD in C.
+          * Truck entries / exits of C obey the same balance as on a bridge; each crossing SAIL of a
+            G ferry enters one component and carries at most cap(G) trucks; a ferry's crossings
+            alternate out of / into C, so its sails out of C <= its sails into C (+1 if it is in C).
+        All these actions involve ferries of G, so the bounds of disjoint sets G add up."""
+        n, T = self.n, self.T
+        active, cap = self.active_trucks, self.cap
+        trucks = len(active)
+        max_cap, max_count = self.max_cap, self.max_count
 
-        for bridge_index, (
-            cost,
-            capacity,
-            weight_capacity,
-            is_road,
-            side_mask,
-        ) in enumerate(self._transport_bridges):
-            crossings = bridge_crossings[bridge_index]
-            crossing_weights = bridge_crossing_weights[bridge_index]
+        def loads(count, total, big):
+            if count <= 1:
+                return count
+            return max(-(-total // max_cap), big, -(-count // max_count))
 
-            truck_starts_inside = bool(side_mask & truck_source_mask)
-            truck_starts_outside = bool(truck_source_mask & ~side_mask)
-            needs_service_inside = bool(side_mask & service_location_mask)
-            needs_service_outside = bool(service_location_mask & ~side_mask)
-            if not truck_starts_inside and needs_service_inside and crossings[1] == 0:
-                crossings[1] = 1
-            if not truck_starts_outside and needs_service_outside and crossings[0] == 0:
-                crossings[0] = 1
+        best = 0
+        for partition in self.ferry_partitions:
+            total = 0
+            for members, group, comp, ferry_cap, size in partition:
+                trucks_in = [0] * size
+                best_cap = [0] * size           # the largest truck in the component
+                aboard_group = 0
+                for i in active:
+                    c = comp[location[i]]
+                    trucks_in[c] += 1
+                    if cap[i] > best_cap[c]:
+                        best_cap[c] = cap[i]
+                    if s[i] >= n and s[i] - n in members:
+                        aboard_group += 1
+                ferries_in = [0] * size
+                for j in group:
+                    ferries_in[comp[s[T + j]]] += 1
+                # per component: count / weight / big of into(C), of out(C), of out(C) not aboard G,
+                # and whether a lying package there has no able truck there
+                stats = {}
+                for w, here, g, is_lying, on_ferry, _ in pending:
+                    c_here = comp[here]
+                    c_goal = comp[g]
+                    if c_here != c_goal:
+                        big = 2 * w > max_cap
+                        st = stats.get(c_goal)
+                        if st is None:
+                            st = stats[c_goal] = [0] * 10
+                        st[0] += 1
+                        st[1] += w
+                        st[2] += big
+                        st = stats.get(c_here)
+                        if st is None:
+                            st = stats[c_here] = [0] * 10
+                        st[3] += 1
+                        st[4] += w
+                        st[5] += big
+                        if on_ferry not in members:
+                            st[6] += 1
+                            st[7] += w
+                            st[8] += big
+                    if is_lying and best_cap[c_here] < w:
+                        st = stats.get(c_here)
+                        if st is None:
+                            st = stats[c_here] = [0] * 10
+                        st[9] = 1
+                disembarks = boards_out = sails_in = sails_out = 0
+                for c, st in stats.items():
+                    enter = loads(st[0], st[1], st[2])
+                    if st[9] and enter < 1:
+                        enter = 1
+                    leave = loads(st[3], st[4], st[5])
+                    boards_out += loads(st[6], st[7], st[8])
+                    here = trucks_in[c]
+                    entries = max(enter, leave - here)
+                    disembarks += entries
+                    exits = max(leave, entries - (trucks - here))
+                    docked = ferries_in[c]
+                    sails_in += max(-(-entries // ferry_cap), -(-exits // ferry_cap) - docked)
+                    sails_out += max(-(-exits // ferry_cap), -(-entries // ferry_cap) - (len(group) - docked))
+                boards = max(disembarks - aboard_group, boards_out)
+                total += boards + disembarks + 3 * max(sails_in, sails_out)
+            if total > best:
+                best = total
+        return best
 
-            edge_crossings = 0
-            for direction in (0, 1):
-                count_crossings = (
-                    crossings[direction] + capacity - 1
-                ) // capacity
-                weight_crossings = (
-                    crossing_weights[direction] + weight_capacity - 1
-                ) // weight_capacity
-                edge_crossings += max(count_crossings, weight_crossings)
-            bridge_travel += cost * edge_crossings
-            if is_road:
-                road_bridge_travel += cost * edge_crossings
-        travel_bound = max(travel_bound, bridge_travel)
-        travel_bound = max(
-            travel_bound,
-            road_bridge_travel + ferry_action_bound,
-        )
-        truck_locations = {
-            t_locs[t_idx]
-            for t_idx in range(self.num_trucks)
-            if not truck_aboard[t_idx]
-        }
-        required_locations = truck_locations | service_locations
-        remaining = required_locations - truck_locations
-        closest = {
-            location: min(
-                (
-                    truck_distance_to(t_idx, location)
-                    for t_idx in range(self.num_trucks)
-                ),
-                default=float("inf"),
-            )
-            for location in remaining
-        }
-        forest_travel = 0
-        while closest:
-            location = min(closest, key=closest.get)
-            distance = closest.pop(location)
-            if distance == float("inf"):
-                break
-            forest_travel += distance
-            for other in closest:
-                closest[other] = min(
-                    closest[other],
-                    self._transport_distances[location][other],
-                )
-        travel_bound = max(travel_bound, forest_travel)
 
-        estimate = handling_actions + travel_bound
-        if len(self._heuristic_cache) >= 300000:
-            self._heuristic_cache.clear()
-        self._heuristic_cache[node.state] = estimate
-        return estimate - tie_breaker
-    
 def create_logistics_problem(game):
     print("<<create_logistics_problem")
     """ Create a logistics problem, based on the description.
