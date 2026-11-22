@@ -3,7 +3,7 @@ import heapq
 import ex1_check
 import search
 
-id = ["No numbers - I'm special!"]
+id = ["212752125"]
 
 # Use of AI tools:
 # I used Github-copilot for an initial implementation of "__init__", "successor", "h_astar" and "goal_test" methods.
@@ -18,6 +18,14 @@ CACHE_LIMIT = 1500000       # entries per cache; a full cache is emptied, so mem
 
 def _ceil_div(a, b):
     return -(-a // b)
+
+
+def _whole(x):
+    """True for a whole number >= 0 (3, 3.0, a numpy int), False for anything else."""
+    try:
+        return x >= 0 and x == int(x)
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def _all_pairs(node_count, edges):
@@ -99,13 +107,21 @@ class LogisticsProblem(search.Problem):
         self.ferry_cap = tuple(initial["Ferries"][f][2] for f in ferries)
         self.weight = tuple(initial["Packages"][p][1] for p in packages)
         self.dest = tuple(initial["Packages"][p][2] for p in packages)
+        # The heuristic's bounds take weights and capacities to be whole numbers >= 0, as in the PDF
+        # (kept as int). For any other numbers h only counts the LOAD / UNLOAD actions still needed,
+        # which is admissible whatever the numbers are.
+        self.plain = not all(_whole(x) for x in self.cap + self.ferry_cap + self.weight)
+        if not self.plain:
+            self.cap, self.ferry_cap, self.weight = (tuple(map(int, xs))
+                                                     for xs in (self.cap, self.ferry_cap, self.weight))
         served = [set(initial["Ferries"][f][1]) for f in ferries]
         ferry_start = [initial["Ferries"][f][0] for f in ferries]
 
         # A truck lighter than every package can never load anything, so it never needs to act.
         lightest = min(self.weight, default=0)
         self.active_trucks = tuple(i for i in range(T) if self.cap[i] >= lightest)
-        self.max_cap = max((self.cap[i] for i in self.active_trucks), default=1)
+        # at least 1, so no bound divides by 0 (a larger divisor only makes a lower bound weaker)
+        self.max_cap = max(1, max((self.cap[i] for i in self.active_trucks), default=1))
         # the trucks that can carry package k at all
         self.carriers = tuple(
             tuple(i for i in self.active_trucks if self.cap[i] >= self.weight[k]) for k in range(P))
@@ -202,7 +218,7 @@ class LogisticsProblem(search.Problem):
         roads = [(a, b) for a in range(n) for b in neighbors[a] if b > a]
         ferry_ports = [sorted(ports[j]) for j in range(F)]
         sailing = tuple(j for j in range(F) if len(ferry_ports[j]) >= 2)
-        self.max_ferry_cap = max((self.ferry_cap[j] for j in sailing), default=1)
+        self.max_ferry_cap = max(1, max((self.ferry_cap[j] for j in sailing), default=1))
 
         # ---- Symmetry: trucks of the same capacity, ferries with the same ports and capacity, and
         # packages with the same weight and goal are interchangeable.
@@ -386,7 +402,7 @@ class LogisticsProblem(search.Problem):
                 comp = components(set(group))
                 if all(len({comp[p] for p in ferry_ports[j]}) == 1 for j in group):
                     continue                    # these ferries never cross between components
-                groups.append((frozenset(group), group, comp, max(self.ferry_cap[j] for j in group),
+                groups.append((frozenset(group), group, comp, max(1, max(self.ferry_cap[j] for j in group)),
                                max(comp) + 1))
             if groups:
                 self.ferry_partitions.append(tuple(groups))
@@ -627,6 +643,8 @@ class LogisticsProblem(search.Problem):
         The parts that are added count different actions, each part is a lower bound on its actions
         in any plan, and a max of lower bounds is a lower bound, so h is admissible."""
         n, T, TF = self.n, self.T, self.TF
+        if self.plain:          # weights / capacities that are not whole numbers >= 0: see __init__
+            return sum(2 if v < n and v != g else 1 if v >= n else 0 for v, g in zip(s[TF:], self.dest))
         fpos = s[T:TF]
         location = [0] * T          # where the truck is (the ferry's port while aboard)
         node_of = [0] * T           # its node in the distance tables
