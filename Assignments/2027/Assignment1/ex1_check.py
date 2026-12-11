@@ -684,6 +684,8 @@ def main():
             show(" ".join(result["plan"]))
         if verdict == "PASS" and set_name in POINTS:
             points[set_name] += POINTS[set_name]
+    print("Points:", ", ".join(f"{s} {p}/{POINTS[s] * len(SETS[s])}" for s, p in points.items()),
+          "(the hidden set is not counted here)")
 
 
 if __name__ == '__main__':
